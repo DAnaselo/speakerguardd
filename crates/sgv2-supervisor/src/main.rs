@@ -151,6 +151,18 @@ mod linux {
         selfcheck::parse(&text).map_err(|e| format!("{path}: {e}"))
     }
 
+    /// Whether to offer the sense binding on this tick: only on a Mac whose
+    /// self-check proved V/I sense, while this tick proved the engine's sense
+    /// input, and while speakers are demanded or granted. Idle, there is no
+    /// sense stream to bind, and the helper liveness poll (`IDLE_POLL_NS`,
+    /// 1 s) ages out after `HELPER_CHECK_MAX_NS` (250 ms), so offering while
+    /// idle flaps on/off whenever a fresh idle report is present. An
+    /// unqualified LSID companion whose release gates keep `granted` false
+    /// still gets the binding while a stream plays (`demand == true`).
+    fn should_offer_sense_bind(sense_channels: usize, sense_proven: bool, demand: bool, granted: bool) -> bool {
+        sense_channels > 0 && sense_proven && (demand || granted)
+    }
+
     /// The plugin's report on the sense binding, for the journal (`None`:
     /// a plugin that does not report it).
     fn sense_bound_words(state: u32) -> Option<&'static str> {
@@ -1643,10 +1655,10 @@ mod linux {
             engine.0.set_amps(amps_playing);
             // The sense binding (LSID): offered while this tick proved the
             // engine's sense input for this blob, on a Mac whose self-check
-            // proved V/I sense. The plugin binds only a unit with an LSID
-            // companion; the companion's release gates still decide its
-            // output.
-            let offer = bind.sense > 0 && observer.sense_proven();
+            // proved V/I sense, and while the speakers are demanded or
+            // granted. The plugin binds only a unit with an LSID companion;
+            // the companion's release gates still decide its output.
+            let offer = should_offer_sense_bind(bind.sense, observer.sense_proven(), obs.demand, sup.granted());
             engine.0.set_sense_bind(offer.then_some(engine_crc));
             let bound = engine.0.header().sense_bound.load(Ordering::Acquire);
             if (offer, bound) != last_sense {
@@ -2024,6 +2036,27 @@ mod linux {
             assert_eq!(adjust_deadline(far, now, true, true, false), now);
             // Waking for demand always schedules WAKE_TICK_NS (2 ms).
             assert_eq!(adjust_deadline(far, now, false, true, true), now + pace::WAKE_TICK_NS);
+        }
+
+        #[test]
+        fn sense_bind_is_not_offered_while_idle_and_drops_when_unproven() {
+            // No V/I sense proven by self-check: never offered.
+            assert!(!should_offer_sense_bind(0, true, true, true));
+            // Idle (play=0, granted=0): never offered even if a fresh idle
+            // report and a periodic helper poll briefly prove the wiring.
+            assert!(!should_offer_sense_bind(12, true, false, false));
+            assert!(!should_offer_sense_bind(12, false, false, false));
+            // Active demand without a grant (e.g. an unqualified LSID
+            // companion whose release gates mute it): offered while proven.
+            assert!(should_offer_sense_bind(12, true, true, false));
+            assert!(!should_offer_sense_bind(12, false, true, false));
+            // Granted during teardown (demand already false): offered while proven.
+            assert!(should_offer_sense_bind(12, true, false, true));
+            assert!(!should_offer_sense_bind(12, false, false, true));
+            // Active and granted: offered while proven, withdrawn immediately
+            // if wiring/links/carrier fail or the session goes stale.
+            assert!(should_offer_sense_bind(12, true, true, true));
+            assert!(!should_offer_sense_bind(12, false, true, true));
         }
     }
 }
