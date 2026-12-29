@@ -2501,5 +2501,305 @@ class OotbFirstbootAndRetry(unittest.TestCase):
             self.assertEqual(up.next_retry_delay(a, endless=True, kind="network"), up.RETRY_DELAYS_S[0])
             self.assertEqual(up.next_retry_delay(a, endless=False, kind="unsteady"), up.RETRY_DELAYS_S[0])
 
+class SameSessionRetryAndPrepareLock(unittest.TestCase):
+    """Self-check exit 2 (cannot-run) retries in the same session, and
+    prepare_locked() serializes speaker preparation without blocking v2 restart."""
 
+    def test_selfcheck_cannot_run_is_retried_in_same_session(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
 
+        with tempfile.TemporaryDirectory() as d:
+            def fake_run(argv, **kw):
+                if "--help" in argv:
+                    return mock.Mock(returncode=0, stdout="verify --before-start", stderr="")
+                js = argv[argv.index("--json") + 1]
+                with open(js, "w") as f:
+                    json.dump({"steps": [{"name": "graph", "result": "cannot-run",
+                                          "detail": "pw-top could not read the speaker graph (exit 255)"}]}, f)
+                return mock.Mock(returncode=2, stdout="", stderr="")
+
+            a = types.SimpleNamespace(scratch=d, at_boot=True, seat_pending=os.path.join(d, "seat-pending"))
+            with mock.patch.object(up, "tool", lambda n: n), \
+                    mock.patch.object(up, "run", fake_run), \
+                    mock.patch.object(up, "run_v2", fake_run), \
+                    mock.patch.object(up, "say"):
+                with self.assertRaises(up.GraphUnsteady) as ctx:
+                    up.selfcheck(a, mode=None)
+            self.assertIn("pw-top could not read the speaker graph", str(ctx.exception))
+            self.assertIsInstance(ctx.exception, up.Retry)
+            with mock.patch.object(up, "floor_notice"):
+                up.unsteady_notice(a, "dual", ctx.exception)
+            self.assertTrue(ctx.exception.again)
+
+            with mock.patch.object(up, "tool", lambda n: n), \
+                    mock.patch.object(up, "run_v2", fake_run), \
+                    mock.patch.object(up, "say"):
+                with self.assertRaises(up.GraphUnsteady) as live_ctx:
+                    up.selfcheck_live(a, sleep=lambda _: None)
+            self.assertIn("pw-top could not read the speaker graph", str(live_ctx.exception))
+
+    def test_prepare_locked_sets_env_for_direct_children_and_releases_on_exit(self):
+        import fcntl
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            lp = os.path.join(d, "prepare.lock")
+            a = types.SimpleNamespace(prepare_lock=lp)
+            seen_env = []
+
+            def fake_run(argv, **kw):
+                seen_env.append(kw.get("env", {}).get(up.PREPARE_LOCK_ENV))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(up, "run", fake_run):
+                with up.prepare_locked(a):
+                    # Lock must be held exclusively while inside the block
+                    fd = os.open(lp, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+                    up.run_v2(["speakerguardd-provision", "run"])
+                # Lock must be released after exiting the block
+                fd = os.open(lp, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+                up.run_v2(["speakerguardd-provision", "run"])
+            self.assertEqual(seen_env, [str(os.getpid()), None])
+
+    def test_locked_retries_brief_contention_and_raises_when_held(self):
+        import fcntl
+        import tempfile
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            lp = os.path.join(d, "upgrade.lock")
+            fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                sleeps = []
+
+                def release_on_first_sleep(dt):
+                    sleeps.append(dt)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
+                with mock.patch.object(up, "LOCK", lp):
+                    with up.locked(retries=3, delay=0.01, sleep=release_on_first_sleep):
+                        self.assertEqual(up._upgrade_lock_depth, 1)
+                    self.assertEqual(up._upgrade_lock_depth, 0)
+                    self.assertEqual(sleeps, [0.01])
+
+                    # Held across all retries still raises Retry
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    sleeps2 = []
+                    with self.assertRaises(up.Retry) as ctx:
+                        with up.locked(retries=2, delay=0.01, sleep=lambda dt: sleeps2.append(dt)):
+                            pass
+                    self.assertIn("another aurora-speaker-upgrade is running", str(ctx.exception))
+                    self.assertEqual(sleeps2, [0.01, 0.01])
+            finally:
+                os.close(fd)
+
+    def test_run_v2_watching_seat_aborts_child_immediately_on_seat_change(self):
+        import sys
+        import time
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        seat_calls = [0]
+        def fake_seat():
+            seat_calls[0] += 1
+            return ("1", "gnome-initial-setup", "greeter") if seat_calls[0] <= 2 else ("2", "alice", "user")
+
+        t0 = time.monotonic()
+        with mock.patch.object(up, "seat0_session", fake_seat), mock.patch.object(up, "say"):
+            with self.assertRaises(up.SeatMoved):
+                up.run_v2_watching_seat(
+                    [sys.executable, "-c", "import time; time.sleep(15)"],
+                    seat=("1", "gnome-initial-setup", "greeter"),
+                    poll_s=0.05,
+                    grace_s=0.5,
+                )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+
+    def test_selfcheck_live_aborts_without_pause_when_seat_changes(self):
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            calls = [0]
+            slept = []
+            seat_state = [("1", "gnome-initial-setup", "greeter")]
+
+            def fake_verify(argv, **kw):
+                calls[0] += 1
+                js = argv[argv.index("--json") + 1]
+                with open(js, "w") as f:
+                    json.dump({"steps": [
+                        {"name": "kernel", "result": "pass"},
+                        {"name": "hardware", "result": "pass"},
+                        {"name": "voicing", "result": "pass"},
+                        {"name": "graph", "result": "refused",
+                         "detail": "speaker protection re-granted during 5 silent pilot starts (4 new grants)"},
+                    ], "live_pilots": True}, f)
+                # Owner signed in while the first live check ran.
+                seat_state[0] = ("2", "alice", "user")
+                return mock.Mock(returncode=1, stdout="", stderr="")
+
+            with mock.patch.object(up, "run_v2", fake_verify), \
+                    mock.patch.object(up, "tool", lambda n: n), \
+                    mock.patch.object(up, "seat0_session", lambda: seat_state[0]), \
+                    mock.patch.object(up, "say"):
+                with self.assertRaises(up.SeatMoved):
+                    up.selfcheck_live(types.SimpleNamespace(scratch=d), sleep=slept.append,
+                                      seat=("1", "gnome-initial-setup", "greeter"))
+            self.assertEqual(calls[0], 1)
+            self.assertEqual(slept, [])
+
+    def test_cmd_run_repeats_immediately_in_new_session_when_seat_moves_during_live_check(self):
+        import contextlib
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            store_dir = os.path.join(d, "store")
+            scratch = os.path.join(d, "scratch")
+            prov_conf = os.path.join(d, "provision.conf")
+            seat_pending = os.path.join(d, "run", "seat-pending")
+            bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID21", "macos_build": "26B123"}).encode()}
+            prov = {"source": "UniversalMac.ipsw", "macos_build": "26B123", "aid": "AID21"}
+            seat_state = [("1", "gnome-initial-setup", "greeter")]
+            live_seats = []
+
+            def fake_live(a, sleep=None, seat=None):
+                live_seats.append(up._switch_seat if seat is None else seat)
+                if len(live_seats) == 1:
+                    seat_state[0] = ("2", "alice", "user")
+                    raise up.SeatMoved("seat0's session changed during the live check")
+                return True
+
+            class FakeId:
+                board, acoustic, unit = "j615", 21, "u1"
+                def __init__(self, adt=None): pass
+                def matches_dt(self): return True
+
+            a = types.SimpleNamespace(
+                store=store_dir, adt=None, at_boot=True, force=False, no_switch=False,
+                ipsw=None, scratch=scratch, chosen="", installer_dirs=[],
+                seat_pending=seat_pending, notice=os.path.join(d, "motd"),
+            )
+            patches = [
+                mock.patch.object(up, "PROVISION_CONF", prov_conf),
+                mock.patch.object(up.collect, "Identity", FakeId),
+                mock.patch.object(up, "wait_interface_mode", lambda w: ("dual", "0")),
+                mock.patch.object(up, "playback_proof", lambda aid: [{"evidence": "ok", "covers": ["a"]}]),
+                mock.patch.object(up, "card_identity", lambda c: "AppleJ615"),
+                mock.patch.object(up, "collect_key", lambda i, a: "k1"),
+                mock.patch.object(up, "acquire_waiting", lambda i, a, w: (bundle, prov)),
+                mock.patch.object(up, "same_speaker_card", lambda m, c, id_: None),
+                mock.patch.object(up, "seat0_session", lambda: seat_state[0]),
+                mock.patch.object(up, "seat0_host", lambda: seat_state[0][1]),
+                mock.patch.object(up, "older_stop", lambda: None),
+                mock.patch.object(up, "provision", lambda s, a: None),
+                mock.patch.object(up, "session_stop", lambda: None),
+                mock.patch.object(up, "session_start", lambda: None),
+                mock.patch.object(up, "graph_deactivate", lambda: None),
+                mock.patch.object(up, "interface_set", lambda c, v: None),
+                mock.patch.object(up, "selfcheck", lambda a, m, **kw: True),
+                mock.patch.object(up, "systemctl", lambda *args: mock.Mock(returncode=0, stdout="", stderr="")),
+                mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"),
+                mock.patch.object(up, "v2_log", lambda u: ""),
+                mock.patch.object(up, "wait_v2", lambda played: True),
+                mock.patch.object(up, "selfcheck_live", fake_live),
+                mock.patch.object(up, "read_v2_user", lambda: "alice"),
+                mock.patch.object(up, "say"),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                rc = up._cmd_run(a)
+            self.assertEqual(rc, up.EXIT_OK)
+            self.assertEqual(live_seats, [("1", "gnome-initial-setup", "greeter"), ("2", "alice", "user")])
+            self.assertTrue(up.Store(store_dir).state().get("switched"))
+
+    def test_amp_fault_still_refuses_when_seat_moves_during_live_check(self):
+        import contextlib
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            store_dir = os.path.join(d, "store")
+            scratch = os.path.join(d, "scratch")
+            prov_conf = os.path.join(d, "provision.conf")
+            seat_pending = os.path.join(d, "run", "seat-pending")
+            bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID21", "macos_build": "26B123"}).encode()}
+            prov = {"source": "UniversalMac.ipsw", "macos_build": "26B123", "aid": "AID21"}
+            seat_state = [("1", "gnome-initial-setup", "greeter")]
+            attempts = [0]
+
+            def fake_live(a, sleep=None, seat=None):
+                attempts[0] += 1
+                seat_state[0] = ("2", "alice", "user")
+                raise up.SeatMoved("seat0 moved")
+
+            class FakeId:
+                board, acoustic, unit = "j615", 21, "u1"
+                def __init__(self, adt=None): pass
+                def matches_dt(self): return True
+
+            a = types.SimpleNamespace(
+                store=store_dir, adt=None, at_boot=True, force=False, no_switch=False,
+                ipsw=None, scratch=scratch, chosen="", installer_dirs=[],
+                seat_pending=seat_pending, notice=os.path.join(d, "motd"),
+            )
+            patches = [
+                mock.patch.object(up, "PROVISION_CONF", prov_conf),
+                mock.patch.object(up.collect, "Identity", FakeId),
+                mock.patch.object(up, "wait_interface_mode", lambda w: ("dual", "0")),
+                mock.patch.object(up, "playback_proof", lambda aid: [{"evidence": "ok", "covers": ["a"]}]),
+                mock.patch.object(up, "card_identity", lambda c: "AppleJ615"),
+                mock.patch.object(up, "collect_key", lambda i, a: "k1"),
+                mock.patch.object(up, "acquire_waiting", lambda i, a, w: (bundle, prov)),
+                mock.patch.object(up, "same_speaker_card", lambda m, c, id_: None),
+                mock.patch.object(up, "seat0_session", lambda: seat_state[0]),
+                mock.patch.object(up, "seat0_host", lambda: seat_state[0][1]),
+                mock.patch.object(up, "older_stop", lambda: None),
+                mock.patch.object(up, "provision", lambda s, a: None),
+                mock.patch.object(up, "session_stop", lambda: None),
+                mock.patch.object(up, "session_start", lambda: None),
+                mock.patch.object(up, "graph_deactivate", lambda: None),
+                mock.patch.object(up, "interface_set", lambda c, v: None),
+                mock.patch.object(up, "selfcheck", lambda a, m, **kw: True),
+                mock.patch.object(up, "systemctl", lambda *args: mock.Mock(returncode=0, stdout="", stderr="")),
+                mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"),
+                mock.patch.object(up, "v2_log", lambda u: "amp fault, protection withdrawn until restart: OverTemp\n"),
+                mock.patch.object(up, "wait_v2", lambda played: True),
+                mock.patch.object(up, "selfcheck_live", fake_live),
+                mock.patch.object(up, "say"),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                with self.assertRaises(up.AmpFault):
+                    up._cmd_run(a)
+            self.assertEqual(attempts[0], 1)

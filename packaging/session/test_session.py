@@ -293,11 +293,8 @@ class MachineFromReport(unittest.TestCase):
             self._machine("j473", dict(report, machine=dict(c, key="j413")))
 
 
-class AmpsUnity(unittest.TestCase):
-    def _run(self, props):
-        g, _, s = build("j316")
-        spk = g.node_id("sgv2.speaker.j316")
-        g.objs[spk]["info"].setdefault("params", {})["Props"] = [props] if props is not None else []
+class CarrierUnity(unittest.TestCase):
+    def _patch_popen(self, poll_rc=0):
         ran = []
 
         class P:
@@ -305,16 +302,23 @@ class AmpsUnity(unittest.TestCase):
                 ran.append(argv)
 
             def poll(self):
-                return 0
+                return poll_rc
 
         orig = sgs.subprocess.Popen
         sgs.subprocess.Popen = lambda argv, **kw: P(argv)
+        return ran, orig
+
+    def _run(self, props, m="j316", node="sgv2.speaker.j316"):
+        g, _, s = build(m)
+        nid = g.node_id(node)
+        g.objs[nid]["info"].setdefault("params", {})["Props"] = [props] if props is not None else []
+        ran, orig = self._patch_popen()
         try:
-            started = s.pin_amps_unity(g)
-            again = s.pin_amps_unity(g)
+            started = s.pin_carrier_unity(g, now=10.0)
+            again = s.pin_carrier_unity(g, now=10.5)
         finally:
             sgs.subprocess.Popen = orig
-        return started, again, ran, spk
+        return started, again, ran, nid
 
     def test_a_volume_on_the_amps_sink_is_put_back_to_unity(self):
         started, again, ran, spk = self._run({"volume": 1.0, "mute": False, "channelVolumes": [0.027] * 6})
@@ -330,6 +334,97 @@ class AmpsUnity(unittest.TestCase):
             started, _, ran, _ = self._run(props)
             self.assertFalse(started, props)
             self.assertEqual(ran, [], props)
+
+    def test_protect_input_muted_resets_all_channels_and_restores_carrier(self):
+        # Live J616C failure: RawSpeakers (6 program + 12 sense = 18 channels)
+        # stuck muted at channelVolumes=[0.0]*18 while voicing is unmuted.
+        g, _, s = build("j616")
+        protect = g.node_id(sgs.PROTECT_INPUT)
+        g.objs[protect]["info"]["params"] = {
+            "Props": [{"volume": 1.0, "mute": True, "channelVolumes": [0.0] * 18}]
+        }
+        self.assertEqual(s.check(g), (True, False))
+        ran, orig = self._patch_popen()
+        try:
+            self.assertTrue(s.pin_carrier_unity(g, now=10.0))
+            # Grant stays withheld until PipeWire actually reports unity.
+            self.assertEqual(s.check(g), (True, False))
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(ran[0][:4], ["pw-cli", "set-param", str(protect), "Props"])
+            expected_vols = ", ".join(["1.0"] * 18)
+            self.assertEqual(ran[0][4], f"{{ mute: false, volume: 1.0, channelVolumes: [ {expected_vols} ] }}")
+            # Rate-limited within 1 s, retried once 1 s has elapsed.
+            self.assertFalse(s.pin_carrier_unity(g, now=10.5))
+            self.assertEqual(len(ran), 1)
+            self.assertTrue(s.pin_carrier_unity(g, now=11.0))
+            self.assertEqual(len(ran), 2)
+            # Once PipeWire applies unity, carrier returns to 1 and no reset runs.
+            g.objs[protect]["info"]["params"] = {
+                "Props": [{"volume": 1.0, "mute": False, "channelVolumes": [1.0] * 18}]
+            }
+            self.assertEqual(s.check(g), (True, True))
+            self.assertFalse(s.pin_carrier_unity(g, now=12.5))
+            self.assertEqual(len(ran), 2)
+        finally:
+            sgs.subprocess.Popen = orig
+
+    def test_sense_and_protect_output_reset_with_own_channel_counts(self):
+        g, _, s = build("j616")
+        sense = g.node_id("sgv2.sense.j616")
+        pout = g.node_id("sgv2.protect.j616.out")
+        g.objs[sense]["info"]["params"] = {
+            "Props": [{"volume": 1.0, "mute": True, "channelVolumes": [0.0] * 12}]
+        }
+        g.objs[pout]["info"]["params"] = {
+            "Props": [dict(PROVEN, channelVolumes=[1.0] * 6, softMute=True)]
+        }
+        self.assertEqual(s.check(g), (True, False))
+        ran, orig = self._patch_popen()
+        try:
+            # Independent per-node rate limits: both nodes reset on the same tick.
+            self.assertTrue(s.pin_carrier_unity(g, now=10.0))
+            self.assertEqual(len(ran), 2)
+            by_id = {cmd[2]: cmd[4] for cmd in ran}
+            self.assertEqual(by_id[str(sense)], f"{{ mute: false, volume: 1.0, channelVolumes: [ {', '.join(['1.0'] * 12)} ] }}")
+            self.assertEqual(by_id[str(pout)], f"{{ mute: false, volume: 1.0, channelVolumes: [ {', '.join(['1.0'] * 6)} ] }}")
+            self.assertFalse(s.pin_carrier_unity(g, now=10.5))
+            # Filter-graph misconfiguration behind the limiter cannot be fixed by
+            # a volume reset: carrier stays False without spamming pw-cli.
+            g.objs[sense]["info"]["params"] = {"Props": [dict(UNITY, channelVolumes=[1.0] * 12)]}
+            g.objs[pout]["info"]["params"] = {
+                "Props": [dict(PROVEN, channelVolumes=[1.0] * 6, params=["audioconvert.filter-graph.disable", False])]
+            }
+            self.assertEqual(s.check(g), (True, False))
+            self.assertFalse(s.pin_carrier_unity(g, now=12.0))
+            self.assertEqual(len(ran), 2)
+        finally:
+            sgs.subprocess.Popen = orig
+
+    def test_missing_recreated_or_inflight_carrier_nodes_are_safe(self):
+        # Machine without sense (j700): protect input uses self.amps channels.
+        g, _, s = build("j700")
+        protect = g.node_id(sgs.PROTECT_INPUT)
+        amps = MACHINES["j700"]["amps"]
+        g.objs[protect]["info"]["params"] = {"Props": [{"volume": 0.5, "mute": False}]}
+        ran, orig = self._patch_popen(poll_rc=None)
+        try:
+            self.assertTrue(s.pin_carrier_unity(g, now=0.0))
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(ran[0][4], f"{{ mute: false, volume: 1.0, channelVolumes: [ {', '.join(['1.0'] * amps)} ] }}")
+            # Still in flight after 1 s: do not spawn a duplicate.
+            self.assertFalse(s.pin_carrier_unity(g, now=2.0))
+            self.assertEqual(len(ran), 1)
+            # Disappearing node does not crash and clears its rate-limit slot.
+            del g.objs[protect]
+            self.assertFalse(s.pin_carrier_unity(g, now=2.1))
+            self.assertEqual(s.last_unity, {})
+            # Recreated node with a new id resets immediately without waiting 1 s.
+            new_protect = g.node(sgs.PROTECT_INPUT, props={"volume": 1.0, "mute": True, "channelVolumes": [0.0] * amps})
+            self.assertTrue(s.pin_carrier_unity(g, now=2.2))
+            self.assertEqual(len(ran), 2)
+            self.assertEqual(ran[1][:4], ["pw-cli", "set-param", str(new_protect), "Props"])
+        finally:
+            sgs.subprocess.Popen = orig
 
 
 class VoicingVolume(unittest.TestCase):
@@ -1197,19 +1292,24 @@ class Memo(unittest.TestCase):
 
 
 class Generated(unittest.TestCase):
-    def test_only_internal_speaker_streams_opt_out_of_saved_mixer_state(self):
+    def test_only_internal_speaker_nodes_opt_out_of_saved_mixer_state(self):
         for m in gen.machines():
             c, w = voiced(m)
+            n = gen.names(m)
             for pre in (False, True):
                 text = gen.pipewire_conf(m, c, w, voicing_pre=pre)
-                outputs = re.findall(r"playback\.props = \{([^}]*)\}", text)
-                expected = [gen.names(m)["protect_out"]]
+                blocks = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", text, re.S)
+                opted_out = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                             if re.search(r"(?m)^\s*state\.restore-props\s*=\s*false$", b)]
+                expected = [n["speaker"]]
+                if c["sense"]:
+                    expected.append(n["sense"])
+                expected.extend([n["protect"], n["protect_out"]])
                 if pre:
                     expected.extend([f"sgv2.voicing.{m}.out"] * (1 + int(gen.spatial_variant(c))))
-                self.assertEqual([re.search(r'node.name\s*= "([^"]+)"', o)[1] for o in outputs], expected, m)
-                self.assertEqual(text.count("state.restore-props"), len(outputs), m)
-                for output in outputs:
-                    self.assertIn("state.restore-props = false", output, m)
+                self.assertEqual(opted_out, expected, (m, pre))
+                self.assertEqual(text.count("state.restore-props"), len(expected), (m, pre))
+                self.assertNotIn(f"sgv2.voicing.{m}", opted_out, (m, pre))
 
     @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
                          "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
@@ -1372,6 +1472,222 @@ check (nil, capture, false, true)
             restored = wait_for(default | {(name, "call")})
             self.assertEqual(original["call"], restored["call"])
 
+    @unittest.skipUnless(shutil.which("lua"), "requires Lua for the WirePlumber hook")
+    def test_speaker_target_hook_refuses_internal_nodes_only(self):
+        stub = """
+local hooks = {}
+function SimpleEventHook (t)
+  hooks[t.name] = t
+  return { register = function () end }
+end
+function Constraint (t) return t end
+function EventInterest (t) return t end
+Log = { open_topic = function () return { info = function () end } end }
+package.loaded["common-utils"] = {
+  parseBool = function (v) return v == true or v == "true" or v == "1" end
+}
+local client_errors = {}
+package.loaded["linking-utils"] = {
+  unwrap_select_target_event = function (_, e)
+    return nil, nil, e.si, e.props, e.flags, e.target
+  end,
+  sendClientError = function (_, node, code, msg)
+    table.insert (client_errors, { node = node, code = code, msg = msg })
+  end
+}
+"""
+        cases = """
+local function run_hook (hook_name, target_name, props)
+  client_errors = {}
+  local destroyed = false
+  local stopped = false
+  local node = { request_destroy = function () destroyed = true end }
+  local si = { get_associated_proxy = function (_, kind) assert (kind == "node"); return node end }
+  local flags = {
+    has_defined_target = true,
+    has_node_defined_target = true,
+    can_passthrough = true,
+  }
+  local event = {
+    si = si,
+    props = props or {},
+    flags = flags,
+    target = target_name and { properties = { ["node.name"] = target_name, ["node.id"] = "42" } } or nil,
+    set_data = function (self, k, v) if k == "target" then self.target = v end end,
+    stop_processing = function () stopped = true end,
+  }
+  hooks[hook_name].execute (event)
+  return event, flags, destroyed, stopped, client_errors
+end
+
+for _, hook_name in ipairs ({ "linking/sgv2-speaker-target-defined", "linking/sgv2-speaker-target" }) do
+  for _, blocked in ipairs ({ "sgv2.speaker.j316", "sgv2.sense.j316", "sgv2.hold.j316" }) do
+    local ev, flags, destroyed, stopped, errs = run_hook (hook_name, blocked, {})
+    assert (ev.target == nil, hook_name .. ":" .. blocked)
+    assert (flags.has_defined_target == false and flags.has_node_defined_target == false and flags.can_passthrough == false)
+    assert (not destroyed and not stopped and #errs == 0)
+  end
+  for _, allowed in ipairs ({
+    "sgv2.voicing.j316",
+    "sgv2.mic.j316",
+    "sgv2.mic.raw.j316",
+    "alsa_output.platform-sound.RawSpeakers",
+    "alsa_output.usb-headset",
+    "sgv2.speakers.j316",
+  }) do
+    local ev, flags, destroyed, stopped, errs = run_hook (hook_name, allowed, {})
+    assert (ev.target ~= nil and ev.target.properties["node.name"] == allowed, hook_name .. ":" .. allowed)
+    assert (flags.has_defined_target == true and flags.has_node_defined_target == true and flags.can_passthrough == true)
+    assert (not destroyed and not stopped and #errs == 0)
+  end
+end
+
+local ev, _, destroyed, stopped, errs = run_hook (
+  "linking/sgv2-speaker-target-defined", "sgv2.speaker.j316", { ["node.dont-fallback"] = "true" })
+assert (ev.target == nil and destroyed and stopped and #errs == 1 and errs[1].code == -2)
+
+local ev2, _, destroyed2, stopped2, errs2 = run_hook (
+  "linking/sgv2-speaker-target-defined", "sgv2.hold.j316", { ["node.dont-fallback"] = "true", ["node.linger"] = "true" })
+assert (ev2.target == nil and not destroyed2 and stopped2 and #errs2 == 0)
+"""
+        subprocess.run(["lua", "-"], input=stub + gen.speaker_target_hook() + cases, text=True, check=True)
+
+    @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
+                         "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
+    def test_internal_speaker_nodes_never_picked_as_target(self):
+        # Policy only, on a private server with silent loopbacks. No ALSA monitor.
+        c, _ = gen.machine("j316")
+        mic_desc = gen.mic_machine("j316")
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            env = dict(PATH=os.environ["PATH"], HOME=root, XDG_RUNTIME_DIR=root,
+                       PIPEWIRE_RUNTIME_DIR=root, DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
+            conf = Path(root, ".config/wireplumber/wireplumber.conf.d")
+            conf.mkdir(parents=True)
+            (conf / "00-policy.conf").write_text(
+                "wireplumber.profiles = { policy = { support.dbus = disabled "
+                "support.portal-permissionstore = disabled support.logind = disabled } }\n")
+            spk_hook = Path(root, gen.SPEAKER_TARGET)
+            spk_hook.write_text(gen.speaker_target_hook())
+            (conf / "60-sgv2-j316.conf").write_text(gen.wireplumber_conf("j316", c, hook=str(spk_hook)))
+            mic_hook = Path(root, gen.MIC_TARGET)
+            mic_hook.write_text(gen.mic_target_hook(mic_desc))
+            (conf / "61-sgv2-mic-j316.conf").write_text(gen.mic_wireplumber_conf(mic_desc, hook=str(mic_hook)))
+
+            def launch(*args):
+                proc = stack.enter_context(subprocess.Popen(
+                    args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                stack.callback(proc.kill)
+                return proc
+
+            def sink(node, media_class, priority):
+                return launch(
+                    "pw-loopback", "-n", node,
+                    "-i", f"node.name={node} media.class={media_class} priority.session={priority} node.virtual=false",
+                    "-o", "node.autoconnect=false node.passive=true",
+                )
+
+            def source(node, media_class, priority):
+                return launch(
+                    "pw-loopback", "-n", node,
+                    "-i", "node.autoconnect=false node.passive=true",
+                    "-o", f"node.name={node} media.class={media_class} priority.session={priority} node.virtual=false",
+                )
+
+            def snapshot():
+                objects = json.loads(subprocess.check_output(["pw-dump"], env=env, timeout=5))
+                self.assertFalse(any(o["type"].endswith(":Device") for o in objects))
+                nodes = {}
+                serials = {}
+                for o in objects:
+                    if o["type"].endswith(":Node"):
+                        props = o["info"]["props"]
+                        name = props.get("node.name")
+                        if name:
+                            nodes[o["id"]] = name
+                            serials[name] = (o["id"], props.get("object.serial"))
+                links = {(nodes.get(o["info"]["output-node-id"]), nodes.get(o["info"]["input-node-id"]))
+                         for o in objects if o["type"].endswith(":Link")}
+                return serials, links
+
+            def wait_for(predicate, desc_msg):
+                deadline = time.monotonic() + 5
+                last = None
+                while True:
+                    last = snapshot()
+                    if predicate(*last):
+                        return last
+                    self.assertLess(time.monotonic(), deadline, (desc_msg, last))
+                    time.sleep(0.05)
+
+            launch("pipewire")
+            deadline = time.monotonic() + 5
+            while not Path(root, "pipewire-0").exists():
+                self.assertLess(time.monotonic(), deadline, "PipeWire failed to start")
+                time.sleep(0.05)
+            launch("wireplumber", "-p", "policy")
+
+            sink("sgv2.speaker.j316", "Audio/Sink/Internal", 0)
+            sink("sgv2.hold.j316", "Audio/Sink/Internal", 0)
+            sink(gen.PROTECT_INPUT, "Audio/Sink/Internal", 0)
+            source("sgv2.sense.j316", "Audio/Source/Internal", 0)
+            voicing = sink("sgv2.voicing.j316", "Audio/Sink", 1000)
+            source("sgv2.mic.j316", "Audio/Source", 1000)
+            ids, _ = wait_for(
+                lambda s, _: {"sgv2.speaker.j316", "sgv2.hold.j316", gen.PROTECT_INPUT,
+                              "sgv2.sense.j316", "sgv2.voicing.j316", "sgv2.mic.j316"} <= set(s),
+                "nodes registered",
+            )
+
+            # Voicing's own link to RawSpeakers (the protection input) still works.
+            launch("pw-play", "--raw", "--target", gen.PROTECT_INPUT, "-P", "node.name=voicing-out", "/dev/zero")
+            # Explicit client targets on internal protection-boundary nodes fall back to safe defaults.
+            launch("pw-play", "--raw", "--target", "sgv2.speaker.j316", "-P", "node.name=direct-spk", "/dev/zero")
+            launch("pw-play", "--raw", "--target", "sgv2.hold.j316", "-P", "node.name=direct-hold", "/dev/zero")
+            launch("pw-record", "--raw", "--target", "sgv2.sense.j316", "-P", "node.name=direct-sense", "-")
+            ids, links = wait_for(
+                lambda _, l: {
+                    ("voicing-out", gen.PROTECT_INPUT),
+                    ("direct-spk", "sgv2.voicing.j316"),
+                    ("direct-hold", "sgv2.voicing.j316"),
+                    ("sgv2.mic.j316", "direct-sense"),
+                } <= l,
+                "explicit internal targets redirected",
+            )
+            for out_n, in_n in links:
+                self.assertNotIn(in_n, ("sgv2.speaker.j316", "sgv2.hold.j316"))
+                self.assertNotEqual(out_n, "sgv2.sense.j316")
+
+            # Explicit target by serial with node.dont-fallback=true is rejected without linking.
+            spk_id, spk_serial = ids["sgv2.speaker.j316"]
+            strict = subprocess.run(
+                ["pw-play", "--raw", "--target", str(spk_serial),
+                 "-P", "node.name=strict-spk node.dont-fallback=true", "/dev/zero"],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            self.assertNotEqual(strict.returncode, 0)
+
+            # Moving an already-playing stream to sgv2.speaker.j316 via metadata leaves it on voicing.
+            direct_id = ids["direct-spk"][0]
+            subprocess.run(["pw-metadata", "-n", "default", "--", str(direct_id), "target.object", str(spk_serial)],
+                           env=env, check=True, timeout=5)
+            subprocess.run(["pw-metadata", "-n", "default", "--", str(direct_id), "target.node", str(spk_id), "Spa:Id"],
+                           env=env, check=True, timeout=5)
+            time.sleep(0.3)
+            _, links = snapshot()
+            self.assertIn(("direct-spk", "sgv2.voicing.j316"), links)
+            self.assertNotIn(("direct-spk", "sgv2.speaker.j316"), links)
+
+            # With no normal Audio/Sink present, find-best-target still never picks internal speaker/hold sinks.
+            voicing.terminate()
+            voicing.wait(timeout=5)
+            wait_for(lambda s, _: "sgv2.voicing.j316" not in s, "voicing removed")
+            launch("pw-play", "--raw", "-P", "node.name=orphan-play node.linger=true", "/dev/zero")
+            time.sleep(0.4)
+            _, links = snapshot()
+            for _, in_n in links:
+                self.assertNotIn(in_n, ("sgv2.speaker.j316", "sgv2.hold.j316"))
+
     def test_voicing_gate_is_per_physical_board_and_default_off(self):
         self.assertFalse(gen.voicing_enabled("j616s", {}))
         self.assertTrue(gen.voicing_enabled("j616s", {"voicing_pre": {"j616s": True}}))
@@ -1527,9 +1843,11 @@ check (nil, capture, false, true)
                 self.assertIn("channelmix.max-volume = 1.0", voicing, m)
 
 
-    def test_no_volume_applies_behind_the_protection(self):
-        # channelmix.disable still applies volumes (up to +20 dB): the two
-        # nodes behind the limiter, and only those, refuse them.
+    def test_no_volume_applies_to_carrier_or_behind_the_protection(self):
+        # channelmix.disable still applies volumes (up to +20 dB): every
+        # carrier node locks volumes so nothing can mute or scale it and drop
+        # the carrier, while the two nodes behind the limiter also refuse any
+        # audioconvert filter graph.
         for m in gen.machines():
             c, w = voiced(m)
             n = gen.names(m)
@@ -1538,10 +1856,15 @@ check (nil, capture, false, true)
                 blocks = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", conf, re.S)
                 locked = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
                           if re.search(r"(?m)^\s*channelmix\.lock-volumes\s*=\s*true$", b)]
-                self.assertEqual(locked, [n["speaker"], n["protect_out"]], (m, pre))
+                expected_locked = [n["speaker"]]
+                if c["sense"]:
+                    expected_locked.append(n["sense"])
+                expected_locked.extend([n["protect"], n["protect_out"]])
+                self.assertEqual(locked, expected_locked, (m, pre))
+                self.assertNotIn(f"sgv2.voicing.{m}", locked, (m, pre))
                 nograph = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
                            if re.search(r"(?m)^\s*audioconvert\.filter-graph\.disable\s*=\s*true$", b)]
-                self.assertEqual(nograph, locked, (m, pre))
+                self.assertEqual(nograph, [n["speaker"], n["protect_out"]], (m, pre))
 
     def test_voicing_sink_starts_quiet_where_no_volume_was_saved(self):
         # WirePlumber starts a sink with no device route and no saved volume
@@ -2181,6 +2504,52 @@ class FaultMessage(unittest.TestCase):
         self.assertEqual(err.getvalue().count("\n"), 1)
 
 
+class Notice(unittest.TestCase):
+    """`notice`: aurora-speaker-upgrade's text on the desktop, once per login."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path, self.done = os.path.join(d.name, "text"), os.path.join(d.name, "done")
+        self.now, self.calls, self.at = 0.0, [], {}
+
+    def sleep(self, s):
+        self.now += s
+        for t in [t for t in self.at if t <= self.now]:
+            self.at.pop(t)()
+
+    def write(self):
+        with open(self.path, "w") as f:
+            f.write("run this command\n")
+
+    def run_notice(self, desktop_from=0.0):
+        def popen(argv, **kw):
+            self.calls.append(argv)
+            return FaultMessage.Proc(0 if self.now >= desktop_from else 1)
+
+        self.assertEqual(sgs.notice_main(self.path, self.done, popen, self.sleep, lambda: self.now), 0)
+
+    def test_the_text_is_shown_once_per_login(self):
+        self.write()
+        self.run_notice()
+        self.run_notice()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("run this command", self.calls[0])
+        self.assertIn(sgs.NOTICE_TITLE, self.calls[0])
+
+    def test_a_text_and_a_desktop_that_come_after_the_login_are_waited_for(self):
+        self.at[20.0] = self.write
+        self.run_notice(desktop_from=40.0)
+        self.assertGreater(len(self.calls), 1)
+        self.assertGreaterEqual(self.now, 40.0)
+        self.assertTrue(os.path.exists(self.done))
+
+    def test_without_a_text_it_ends_and_shows_nothing(self):
+        self.run_notice()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(self.done))
+
+
 class MicJackFollow(unittest.TestCase):
     """The built-in microphone's watcher (speakerguardd-session mic): the
     processed source's chain runs while the card's "Internal Mic Jack"
@@ -2524,6 +2893,106 @@ class MicJackFollow(unittest.TestCase):
         # include/uapi/sound/asound.h on a 64-bit kernel
         self.assertEqual(sgs._ELEM_LIST, 0xC0505510)
         self.assertEqual(__import__("struct").calcsize(sgs._ID_FMT), sgs._ID_SIZE)
+
+
+class MicArrayNode(unittest.TestCase):
+    """PipeWire opens the microphone's card once, as it starts. When its user
+    could not open the card yet, the watcher creates the node later
+    (asahi-audio#79)."""
+
+    PIPEWIRE = os.path.join(HERE, "..", "pipewire")
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.proc, self.dev = os.path.join(td.name, "asound"), os.path.join(td.name, "snd")
+        os.mkdir(self.proc)
+        os.mkdir(self.dev)
+        os.symlink("card3", os.path.join(self.proc, "AppleJ316Mic"))
+        self.nodes, self.created, self.works, self.answers = [], [], True, True
+        real_log, self.logs = sgs.log, []
+        sgs.log = lambda *a: self.logs.append(" ".join(map(str, a)))
+        self.addCleanup(setattr, sgs, "log", real_log)
+        self.array = sgs.MicArray(os.path.join(self.PIPEWIRE, "sgv2-mic-j316.conf"), run=self.run_tool,
+                                  proc_asound=self.proc, dev_snd=self.dev)
+
+    def run_tool(self, argv, **kw):
+        if argv[0] == "pw-cli":
+            self.assertEqual(argv[1:3], ["create-node", "adapter"])
+            self.created.append(argv[3])
+            if self.works:
+                self.nodes.append("sgv2.mic.raw.j316")
+            return None
+        out = json.dumps([{"info": {"props": {"node.name": n}}} for n in self.nodes]) if self.answers else ""
+        return sgs.subprocess.CompletedProcess(argv, 0, out, "")
+
+    def grant(self, *names):
+        for n in names:
+            open(os.path.join(self.dev, n), "w").close()
+
+    def test_a_missing_node_is_created_once_its_card_can_be_opened(self):
+        self.assertFalse(self.array.step(0.0))
+        # logind sets the access device by device
+        self.grant("controlC3")
+        self.assertFalse(self.array.step(1.0))
+        self.assertEqual(self.created, [])
+        self.grant("pcmC3D0c")
+        self.assertTrue(self.array.step(2.0))
+        self.assertTrue(self.array.step(3.0))
+        self.assertEqual(len(self.created), 1)
+        for want in ('node.name              = "sgv2.mic.raw.j316"', "factory.name           = api.alsa.pcm.source",
+                     "object.linger = true"):
+            self.assertIn(want, self.created[0])
+        self.assertNotIn("#", self.created[0])
+
+    def test_a_node_that_is_there_is_left_alone(self):
+        self.grant("controlC3", "pcmC3D0c")
+        self.nodes.append("sgv2.mic.raw.j316")
+        self.assertTrue(self.array.step(0.0))
+        self.assertEqual((self.created, self.logs), ([], []))
+
+    def test_nothing_is_created_while_pipewire_does_not_answer(self):
+        self.grant("controlC3", "pcmC3D0c")
+        self.answers = False
+        self.assertFalse(self.array.step(0.0))
+        self.assertEqual(self.created, [])
+        self.answers = True
+        self.assertTrue(self.array.step(1.0))
+
+    def test_the_tools_come_from_the_directory_of_the_given_pipewire(self):
+        self.grant("controlC3", "pcmC3D0c")
+        ran = []
+
+        def run(argv, **kw):
+            ran.append(argv[0])
+            return self.run_tool([os.path.basename(argv[0]), *argv[1:]], **kw)
+
+        array = sgs.MicArray(os.path.join(self.PIPEWIRE, "sgv2-mic-j316.conf"), pipewire="/opt/pw/bin/pipewire", run=run,
+                             proc_asound=self.proc, dev_snd=self.dev)
+        self.assertTrue(array.step(0.0))
+        self.assertEqual(ran, ["/opt/pw/bin/pw-dump", "/opt/pw/bin/pw-cli", "/opt/pw/bin/pw-dump"])
+
+    def test_a_node_that_cannot_be_created_is_tried_again_with_a_growing_delay(self):
+        self.grant("controlC3", "pcmC3D0c")
+        self.works = False
+        tries = []
+        for t in range(100):
+            n = len(self.created)
+            self.assertFalse(self.array.step(float(t)))
+            if len(self.created) > n:
+                tries.append(t)
+        self.assertEqual(tries, [0, 1, 3, 7, 15, 31, 61, 91])
+
+    def test_every_packaged_microphone_has_its_array(self):
+        chains = [f for f in os.listdir(self.PIPEWIRE) if f.startswith("sgv2-mic-") and f.endswith(".chain.conf")]
+        self.assertTrue(chains)
+        for f in chains:
+            array = sgs.MicArray(sgs.mic_array_conf(os.path.join(self.PIPEWIRE, "..", "chain", f)))
+            self.assertFalse(array.ready, f)
+            self.assertEqual(array.name, "sgv2.mic.raw." + f.split("-")[2].split(".")[0])
+
+    def test_without_the_file_the_chain_runs_as_before(self):
+        self.assertTrue(sgs.MicArray("/nonexistent/sgv2-mic-j316.conf").step(0.0))
 
 
 class CardAccess(unittest.TestCase):

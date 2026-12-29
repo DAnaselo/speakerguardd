@@ -9,7 +9,7 @@ Each file holds:
 - the protection hold sink (`sgv2.hold.<machine>`, `support.null-audio-sink`, `node.driver = true`, `priority.driver = 0`) in a separate `node.group` (`sgv2.pregrant.<machine>`) shared by the voicing sink and protect filter-chain, so the speaker chain keeps its locked 512-frame quantum while the amps are unlinked (pre-grant and post-withdrawal hold) without pulling unrelated drivers such as the built-in microphone array off their quantum, suspends at 0 cycles when idle, and yields cleanly to the amps (`priority.driver = 2000`) on grant without `support.node.driver`'s withdrawal catch-up burst;
 - the protect filter-chain around one `sgv2` LV2 instance. Its input is named `alsa_output.platform-sound.RawSpeakers`, the name the machine's voicing graph targets.
 
-The amps' sink and the protect filter-chain's output sit behind the limiter, so both set `channelmix.lock-volumes = true`: PipeWire ignores any volume or mute set on them (`channelmix.disable` alone still applies it, up to +20 dB). The session helper also reports the carrier as not ok while either is away from unity.
+All four carrier nodes (the protect stage's input and output, the sense source, and the amps' sink) set `state.restore-props = false` and `channelmix.lock-volumes = true`: WirePlumber does not restore saved mixer state onto them, and PipeWire ignores any volume or mute set on them (`channelmix.disable` alone still applies it, up to +20 dB). The two nodes behind the limiter (the protect stage's output and the amps' sink) also set `audioconvert.filter-graph.disable = true`. The session helper reports the carrier as not ok while any of them is away from unity and resets an unlocked carrier node back to unity.
 
 See `gen.py` for the whole graph and `../session/speakerguardd-session` for the links and the report.
 
@@ -135,6 +135,11 @@ the command exit nonzero. Keep that take for diagnostics only and repeat
 with an independent reference with verified headroom. Reducing the level
 of already clipped samples cannot recover them. Zero endpoints alone
 cannot rule out earlier saturation or establish speaker distortion.
+
+**Late access.** PipeWire opens the array once, as it starts. When its user
+may not open the card yet (a lingering user's PipeWire starts at boot,
+before the login), the watcher creates the same node as soon as the card
+can be opened, and starts the chain after it.
 
 **The lid.** The watcher runs the chain only while the card's
 `Internal Mic Jack` (the card-interface control the kernel drives from the

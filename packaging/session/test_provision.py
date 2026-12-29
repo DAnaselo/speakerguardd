@@ -1026,6 +1026,35 @@ class Handover(Base):
         d = dirs["pipewire"]
         return [n for n in (os.listdir(d) if os.path.isdir(d) else []) if n.startswith("sgv2")]
 
+    def test_a_login_without_the_speaker_graph_starts_the_notice(self):
+        import pwd
+        calls = []
+        self.patch(prov.subprocess, "run", lambda argv, **kw: calls.append(argv))
+        person = types.SimpleNamespace(pw_uid=1000, pw_shell="/bin/bash")
+        self.patch(pwd, "getpwuid", lambda uid: person)
+        self.patch(prov, "regular", lambda pw, rng: pw.pw_uid >= 1000)
+        prov.start_notice()
+        self.assertEqual(calls[0][0], "systemd-run")
+        self.assertEqual(calls[0][-2:], [os.path.join(prov.HERE, "speakerguardd-session"), "notice"])
+        person.pw_uid = 120  # a login screen
+        prov.start_notice()
+        self.assertEqual(len(calls), 1)
+
+        started = []
+        self.patch(prov, "start_notice", lambda: started.append(1))
+        self.patch(prov, "migrate_speaker_default", lambda *a: None)
+        self.patch(prov, "user_conf_dirs", lambda: {d: os.path.join(self.t, "home", d) for d in ("pipewire", "wireplumber")})
+        self.p.root = ""  # as on a Mac; every path stays in the test's tree
+        prov.write_atomic(self.p.graph_state, "result=refused\n")
+        prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=1), self.p)
+        self.assertEqual(started, [1])
+        prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=0), self.p)  # PipeWire's own pre-start check
+        self.assertEqual(started, [1])
+        prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\n")
+        prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=1), self.p)
+        self.assertEqual(started, [1])
+
     def test_no_graph_while_the_move_is_under_way(self):
         # conf and state already name this user, the supervisor does not run for it yet
         me = os.getuid()
@@ -1503,6 +1532,18 @@ class Graph(Base):
         prov.write_atomic(self.p.bind, "voicing_pre=true\nparams_sha256=bbb\n")
         self.assertNotEqual(first, prov.graph_digest(self.p))
 
+    def test_speaker_target_hook_tracked_in_digest_and_cleared(self):
+        import gen
+
+        self.provisioned()
+        hook = os.path.join(self.p.graph, "wireplumber", gen.SPEAKER_TARGET)
+        prov.write_atomic(hook, gen.speaker_target_hook())
+        first = prov.graph_digest(self.p)
+        prov.write_atomic(hook, gen.speaker_target_hook() + "-- changed\n")
+        self.assertNotEqual(first, prov.graph_digest(self.p))
+        prov.clear_graph(self.p)
+        self.assertFalse(os.path.exists(hook))
+
 
     def provisioned(self):
         self.assertEqual(self.run_(), 0)
@@ -1667,6 +1708,110 @@ class Graph(Base):
             self.assertFalse(matches_any(rules, {
                 "api.alsa.card.id": "AppleJ316HPAI", "api.alsa.pcm.device": "1",
                 "api.alsa.path": "hw:1,1", "api.alsa.pcm.stream": "playback",
+            }))
+
+    def test_wireplumber_does_not_open_the_microphone_card(self):
+        """Opening it to look at its formats makes the kernel's indicator flash at each login."""
+        import gen
+        for path in sorted(glob.glob(os.path.join(gen.PKG, "wireplumber", "61-sgv2-mic-*.conf"))):
+            with self.subTest(os.path.basename(path)), open(path) as f:
+                rule = [r for r in f.read().split("matches = [")[1:] if "device.disabled = true" in r]
+                self.assertEqual(len(rule), 1)
+                clauses = re.findall(r'\{ device\.name = "~alsa_card\.\*", api\.alsa\.card\.name = "~(.*?)" \}', rule[0])
+                self.assertEqual(len(clauses), rule[0].split("]")[0].count("{"))
+                def skipped(name):
+                    return any(re.search(c, name) for c in clauses)
+                for name in ("MacBook Pro Microphones", "MacBook Air Microphones", "iMac Microphones",
+                             "MacBook Pro J614 HPAI", "MacBook Air J413 AOP"):
+                    self.assertTrue(skipped(name), name)
+                for name in ("MacBook Pro J616", "MacBook Pro J616 Jack", "Mac mini J473", "Apple HDMI", "USB Audio",
+                             "Yeti Stereo Microphone", "USB Microphones"):
+                    self.assertFalse(skipped(name), name)
+
+    def test_mic_wireplumber_conf_covers_busy_pro_audio_and_non_acp_nodes(self):
+        import gen
+
+        def parse_matches(text):
+            block = re.search(r"matches\s*=\s*\[\n(.*?)\n\s*\]", text, re.S)
+            self.assertIsNotNone(block)
+            parsed = []
+            for body in re.findall(r"\{ ([^{}]+) \}", block.group(1)):
+                clause = {}
+                for key, raw in re.findall(r'([A-Za-z0-9._-]+)\s*=\s*("[^"]*"|\d+)', body):
+                    clause[key] = raw.strip('"')
+                parsed.append(clause)
+            return parsed
+
+        def matches_any(rules, props):
+            for clause in rules:
+                ok = True
+                for key, pat in clause.items():
+                    val = props.get(key)
+                    if val is None:
+                        ok = False
+                        break
+                    if pat.startswith("~"):
+                        if re.search(pat[1:], val) is None:
+                            ok = False
+                            break
+                    elif val != pat:
+                        ok = False
+                        break
+                if ok:
+                    return True
+            return False
+
+        desc = gen.mic_machine("j413")
+        with_lp = dict(desc, lpmic_dev=1)
+        with open(os.path.join(gen.PKG, "wireplumber", "61-sgv2-mic-j413.conf")) as f:
+            shipped = f.read()
+        for text, has_lp in ((gen.mic_wireplumber_conf(desc), False),
+                             (shipped, False),
+                             (gen.mic_wireplumber_conf(with_lp), True)):
+            rules = parse_matches(text)
+            # UCM and normal ACP/Pro Audio.
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.path": "hw:AppleJ413Mic,0", "api.alsa.pcm.stream": "capture",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "alsa.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "capture",
+            }))
+            # Pro Audio busy at probe: PipeWire omits alsa.device.
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,0",
+                "api.alsa.pcm.stream": "capture", "device.profile.name": "pro-input-0",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:3,0,0",
+                "api.alsa.pcm.stream": "capture",
+            }))
+            # Non-ACP nodes (api.alsa.use-acp = false): api.alsa.card.id + api.alsa.pcm.device.
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ413Mic", "api.alsa.pcm.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "capture",
+            }))
+            # Low-power microphone PCM (lpai) when present.
+            for props in (
+                {"alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,1",
+                 "api.alsa.pcm.stream": "capture", "device.profile.name": "pro-input-1"},
+                {"api.alsa.card.id": "AppleJ413Mic", "api.alsa.pcm.device": "1",
+                 "api.alsa.path": "hw:0,1", "api.alsa.pcm.stream": "capture"},
+            ):
+                self.assertEqual(matches_any(rules, props), has_lp)
+            # Negative cases: adjacent device number, opposite direction, wrong card.
+            self.assertFalse(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,10", "api.alsa.pcm.stream": "capture",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "alsa.id": "AppleJ413Mic", "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "api.alsa.path": "hw:AppleJ413Mic,0", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ413", "api.alsa.pcm.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "capture",
             }))
 
     def test_raw_rules_for_every_user_from_the_start(self):
@@ -2065,6 +2210,23 @@ class Sleep(Base):
         # A resume without a hold (a sleep v2 did not see) is fine too
         self.assertEqual(prov.cmd_wake(self.args("wake"), self.p), 0)
 
+    def test_wake_resets_every_unit_the_supervisor_starts(self):
+        """Quick aborted sleeps start the supervisor, and with it each unit it
+        requires, several times in a few seconds: one of them left at its
+        start limit keeps the supervisor down."""
+        with open(os.path.join(HERE, "..", "systemd", "speakerguardd.service")) as f:
+            required = [u for line in f if line.startswith("Requires=") for u in line.strip().split("=", 1)[1].split()]
+        self.assertTrue(required)
+        self.p.root = ""  # the hold's path is already the test root's
+        for unit in ("speakerguardd.service", "speakerguardd-v2.service"):
+            with mock.patch.object(prov.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                self.assertEqual(prov.cmd_wake(self.args("wake", unit=unit), self.p), 0)
+            reset, start = [c.args[0] for c in run.call_args_list]
+            want = {u.replace("speakerguardd", unit.removesuffix(".service"), 1) for u in required} | {unit}
+            self.assertEqual(reset[:2], ["systemctl", "reset-failed"])
+            self.assertEqual(set(reset[2:]), want)
+            self.assertEqual(start, ["systemctl", "start", "--no-block", unit])
+
     def test_session_helper_honours_the_hold(self):
         import importlib.machinery
         import importlib.util
@@ -2073,10 +2235,6 @@ class Sleep(Base):
         ses = importlib.util.module_from_spec(spec)
         loader.exec_module(ses)
         self.assertEqual(ses.SLEEP_HOLD, prov.Paths().hold)
-
-    def test_provision_unit_name(self):
-        self.assertEqual(prov.provision_unit("speakerguardd.service"), "speakerguardd-provision.service")
-        self.assertEqual(prov.provision_unit("speakerguardd-v2.service"), "speakerguardd-v2-provision.service")
 
     def test_helper_amps_needs_a_fresh_report(self):
         self.assertIsNone(prov.helper_amps({}, 0))
@@ -3150,11 +3308,15 @@ class Gate(Base):
                 self.assertIn("sgv2#voicing", text)
                 self.assertIn("DEV=7", text)
                 self.assertNotIn("DEV=1", text)
+            hook = os.path.abspath(os.path.join(args.wireplumber_dir, gen.SPEAKER_TARGET))
+            with open(hook) as f:
+                self.assertEqual(f.read(), gen.speaker_target_hook())
             with open(os.path.join(args.wireplumber_dir, "60-sgv2-j999.conf")) as f:
                 text = f.read()
                 self.assertIn("node.software-dsp.rules = []", text)
                 self.assertIn("alsa.device = 7", text)
                 self.assertNotIn("alsa.device = 1", text)
+                self.assertIn(json.dumps(hook), text)
             self.assertIn("--pcm 7", prov.read_kv(self.p.conf)["SGV2_ARGS"])
             with open(os.path.join(self.p.raw, gen.RAW_RULES)) as f:
                 self.assertIn("alsa.device = 7", f.read())
@@ -4141,7 +4303,7 @@ class Microphone(Base):
                 texts[sub] = f.read()
         self.assertNotIn("DEV=1", texts["pipewire"] + texts["chain"])
         self.assertIn('node.name          = "sgv2.mic.j316"', texts["chain"])
-        self.assertIn('{ api.alsa.path = "hw:AppleJ316Mic,1" }', texts["wireplumber"])
+        self.assertIn('{ api.alsa.path = "hw:AppleJ316Mic,1", api.alsa.pcm.stream = "capture" }', texts["wireplumber"])
 
     def test_an_older_kernel_card_keeps_its_name(self):
         self.mic_card(dev=1, pcm_id="lpai")
@@ -4162,7 +4324,7 @@ class Microphone(Base):
         with open(os.path.join(self.p.mic_graph, "pipewire", "sgv2-mic-j316.conf")) as f:
             self.assertIn('api.alsa.path          = "hw:CARD=AppleJ316HPAI,DEV=3"', f.read())
         with open(os.path.join(self.p.mic_graph, "wireplumber", "61-sgv2-mic-j316.conf")) as f:
-            self.assertIn('{ api.alsa.path = "hw:AppleJ316HPAI,3" }', f.read())
+            self.assertIn('{ api.alsa.path = "hw:AppleJ316HPAI,3", api.alsa.pcm.stream = "capture" }', f.read())
         # a kernel that does not name the PCM: the driver's own device
         shutil.rmtree(os.path.join(self.p.proc_asound, "AppleJ316HPAI"))
         self.mic_card(dev=0, pcm_id="AOP")
@@ -4893,6 +5055,210 @@ class OotbFirstbootTests(Base):
         # Remaining shared budget was 0.5 s, so the pw-metadata poll must stop
         # at 203.0 s instead of adding another 2.0 s (204.5 s).
         self.assertLessEqual(now[0], 203.2)
+
+class ProvisionUpgradeOverlapTest(Base):
+    """Regression tests for the J615 first-boot overlap between
+    aurora-speaker-upgrade and speakerguardd-v2-provision / seat."""
+
+    def test_gate_seat_pending_admits_only_seat_unit(self):
+        self.board("j999")
+        self.ctl({"dump_rc": 1})
+        g = os.path.join(self.t, "gate.json")
+        with open(g, "w") as f:
+            json.dump(GATE, f)
+        marker = os.path.join(self.t, "seat-pending")
+        with open(marker, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        self.patch(gate, "kernel_interface", lambda wait, **kw: ("dual", "AppleJ615"))
+        self.patch(gate, "PROVISION_CONF", os.path.join(self.t, "provision.conf"))
+
+        def decide_for(caller_unit):
+            a = types.SimpleNamespace(
+                gate=g, dt=self.dt, tuning_cli=self.cli, wait=0, state=self.p.state,
+                cmd="prepare", setting=os.path.join(self.t, "upgrade-interface"),
+                seat_pending=marker, caller_unit=caller_unit,
+            )
+            return gate.decide(a)[0]
+
+        self.assertTrue(decide_for("speakerguardd-v2-seat.service"))
+        self.assertTrue(decide_for("speakerguardd-seat.service"))
+        for non_seat in ("speakerguardd-v2-provision.service", "speakerguardd-provision.service",
+                         "speakerguardd-v2-selfcheck.service", "speakerguardd-selfcheck.service"):
+            self.assertFalse(decide_for(non_seat), non_seat)
+        # Verify cgroupv2 path parsing
+        cg = os.path.join(self.t, "cgroup")
+        for line, want in (("0::/system.slice/speakerguardd-v2-provision.service\n", "speakerguardd-v2-provision.service"),
+                           ("0::/system.slice/speakerguardd-v2-seat.service\n", "speakerguardd-v2-seat.service"),
+                           ("0::/user.slice/user-1000.slice/session-2.scope\n", None)):
+            with open(cg, "w") as f:
+                f.write(line)
+            self.assertEqual(gate._caller_unit(cg), want)
+
+    def test_session_start_resolves_installed_v2_graph_unit(self):
+        udir = os.path.join(self.p.root, "usr", "lib", "systemd", "user")
+        os.makedirs(udir, exist_ok=True)
+        with open(os.path.join(udir, "speakerguardd-v2-graph.service"), "w") as f:
+            f.write("[Unit]\n")
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.session_stopped, "user=alice\nunits=pipewire.socket,pipewire.service\n")
+        calls = []
+
+        def fake_usctl(user, *a, timeout=60):
+            calls.append((user, a))
+            return prov.subprocess.CompletedProcess(a, 0, "", "")
+
+        self.patch(prov, "user_systemctl", fake_usctl)
+        self.patch(prov, "unit_states", lambda user, units, timeout=20: {u: "active" for u in units})
+        down = prov.session_start(self.p, "speakerguardd-graph.service", wait=1.0)
+        self.assertEqual(down, [])
+        self.assertEqual(calls[0], ("alice", ("start", "speakerguardd-v2-graph.service")))
+        self.assertEqual(calls[1], ("alice", ("reset-failed", "speakerguardd-v2-session.service")))
+
+    def test_cmd_run_serializes_behind_prepare_lock_and_reenters_for_ancestor(self):
+        import fcntl
+        import threading
+
+        os.makedirs(self.p.graph, exist_ok=True)
+        fd = os.open(self.p.prepare_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        entered = []
+        done = threading.Event()
+
+        def worker():
+            with prov.prepare_lock(self.p):
+                entered.append(time.monotonic())
+            done.set()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        time.sleep(0.15)
+        self.assertEqual(entered, [])
+        released_at = time.monotonic()
+        os.close(fd)
+        t.join(timeout=5)
+        self.assertTrue(done.is_set())
+        self.assertGreaterEqual(entered[0], released_at - 0.01)
+
+        # Direct child of the lock holder re-enters without deadlocking
+        fd2 = os.open(self.p.prepare_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd2, fcntl.LOCK_EX)
+        old_env = os.environ.get(prov.PREPARE_LOCK_ENV)
+        os.environ[prov.PREPARE_LOCK_ENV] = str(os.getpid())
+        try:
+            with prov.prepare_lock(self.p):
+                reentered = True
+            self.assertTrue(reentered)
+        finally:
+            if old_env is None:
+                os.environ.pop(prov.PREPARE_LOCK_ENV, None)
+            else:
+                os.environ[prov.PREPARE_LOCK_ENV] = old_env
+            os.close(fd2)
+
+    def test_cmd_run_defers_when_seat_pending_without_interface_or_bundle(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, prov.GENERATED + "\nSGV2_USER=alice\n")
+        sp = os.path.join(self.t, "seat-pending")
+        with open(sp, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        a = self.args("run")
+        a.seat_pending = sp
+        mic_called = []
+        self.patch(prov, "mic_step", lambda *_: mic_called.append(True))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = prov.cmd_run(a, self.p)
+        self.assertEqual(rc, prov.EXIT_NO_SEAT)
+        self.assertFalse(os.path.exists(self.p.conf))
+        self.assertEqual(mic_called, [])
+
+    def test_seat_waits_for_active_upgrade_lock(self):
+        import fcntl
+        import threading
+
+        os.makedirs(os.path.dirname(self.p.upgrade_lock), exist_ok=True)
+        fd = os.open(self.p.upgrade_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        checked = []
+
+        def release_soon():
+            time.sleep(0.2)
+            checked.append(("release", time.monotonic()))
+            os.close(fd)
+
+        t = threading.Thread(target=release_soon)
+        t.start()
+        with contextlib.redirect_stderr(io.StringIO()):
+            ok = prov.wait_for_upgrade(self.p, limit=5.0)
+        done_at = time.monotonic()
+        t.join(timeout=5)
+        self.assertTrue(ok)
+        self.assertEqual(len(checked), 1)
+        self.assertGreaterEqual(done_at, checked[0][1] - 0.01)
+
+    def test_locked_handover_skips_v2_restart_when_seat_pending(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.conf,
+                          prov.GENERATED + "\nSGV2_USER=olduser\nSGV2_UID=999\nSGV2_ARGS=\"--uid 999 --x\"\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=olduser\n")
+        sp = os.path.join(self.t, "seat-pending")
+        with open(sp, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        a = self.args("seat")
+        a.seat_pending = sp
+        a.unit = "speakerguardd-v2.service"
+        calls = []
+        self.patch(prov, "by_name", lambda n: ME)
+        self.patch(prov, "release_host", lambda p, u: True)
+        self.patch(prov, "restart_released", lambda *_: None)
+        self.patch(prov, "unit_state", lambda u: ("inactive", False, 0))
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "ensure_pipewire_graph_requirement", lambda *_: None)
+        self.patch(prov, "refresh_session", lambda *_: None)
+        self.patch(prov, "restore_stopped_sockets", lambda *_: [])
+        with mock.patch.object(prov.subprocess, "run", lambda cmd, **kw: (calls.append(cmd), prov.subprocess.CompletedProcess(cmd, 0, "", ""))[1]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                prov.locked_handover(a, self.p, ME.pw_name, True)
+        self.assertNotIn(["systemctl", "restart", "--no-block", "speakerguardd-v2.service"], calls)
+
+    def test_cmd_seat_starts_limit_after_upgrade_wait(self):
+        a = self.args("seat")
+        a.seat_state = os.path.join(self.t, "seat0")
+        with open(a.seat_state, "w") as f:
+            f.write("ACTIVE=c1\n")
+        now = [100.0]
+        seen_limits = []
+        rounds = []
+
+        def fake_wait(p, lock_path=None):
+            # Simulate waiting 34 s for aurora-speaker-upgrade (> SEAT_LIMIT_S = 30 s)
+            now[0] += 34.0
+            return True
+
+        def fake_seat_round(args, p):
+            rounds.append(now[0])
+            return False
+
+        def fake_seat_changed(path, seen, limit):
+            seen_limits.append(limit)
+            return False
+
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov, "wait_for_upgrade", fake_wait)
+        self.patch(prov, "seat_round", fake_seat_round)
+        self.patch(prov, "seat_changed", fake_seat_changed)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(len(rounds), 1)
+        # Deadline must be computed AFTER wait_for_upgrade (134 + 30 = 164), not before (130)
+        self.assertEqual(seen_limits, [134.0 + prov.SEAT_LIMIT_S])
+
+        # When wait_for_upgrade times out (False), cmd_seat returns 0 without calling seat_round
+        rounds.clear()
+        seen_limits.clear()
+        self.patch(prov, "wait_for_upgrade", lambda p, lock_path=None: False)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(rounds, [])
+        self.assertEqual(seen_limits, [])
 
 
 if __name__ == "__main__":

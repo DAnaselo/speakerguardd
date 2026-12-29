@@ -160,6 +160,10 @@ FAULT_BODY = (
 # At login the desktop's notification service may start later than the helper.
 FAULT_RETRY_S = 5.0
 FAULT_TRIES = 60
+# aurora-speaker-upgrade's text for a Mac whose speakers wait for a command by
+# hand. The `notice` run of this helper shows it, once per login.
+NOTICE_PATH = "/run/aurora-speaker-notice"
+NOTICE_TITLE = "The built-in speakers are muted"
 # A link the persistent connection was asked to remove and that is still
 # in the graph after this long is removed again with pw-link -d.
 UNLINK_RETRY_S = 0.5
@@ -865,6 +869,17 @@ def proven_unity(props):
             and params.get("audioconvert.filter-graph.disable") is True)
 
 
+def _needs_unity_reset(props):
+    """Whether a carrier node's reported Props has a volume or mute away from
+    unity that a Props reset can clear. Empty/unreported Props are left alone."""
+    if not props:
+        return False
+    if not unity(props) or props.get("softMute", False):
+        return True
+    sv = props.get("softVolumes")
+    return isinstance(sv, list) and any(abs(v - 1.0) > 1e-6 for v in sv)
+
+
 class Session:
     def __init__(self, m, c):
         self.m, self.c = m, c
@@ -900,7 +915,7 @@ class Session:
         self.ds_asked_at = -10.0
         self.ds_marked = False
         self.last_suspend = -10.0
-        self.last_unity = -10.0
+        self.last_unity = {}
         self.pending = {}
         # the persistent connection for unlinks, and when each link was
         # last asked to go through it
@@ -986,28 +1001,54 @@ class Session:
             carrier = carrier and proven_unity(g.node_props(nid))
         return ok, carrier
 
-    def pin_amps_unity(self, g):
-        """The amps' sink carries no volume: the protect stage models exactly
-        what reaches the amps, and the user's volume lives in the voicing in
-        front of it. A volume or mute set on it (by a session restore, a
-        mixer or a script) is put back to unity, at most once a second.
-        Returns True when a reset was started."""
-        spk = g.node_id(self.speaker)
-        props = g.node_props(spk) if spk is not None else {}
-        if not props or unity(props):
-            return False
-        now = time.monotonic()
-        if now - self.last_unity < 1.0:
-            return False
-        self.last_unity = now
-        n = max(len(props.get("channelVolumes", [])), self.amps)
-        vols = ", ".join(["1.0"] * n)
-        log(f"amps sink volume {props.get('volume')} {props.get('channelVolumes')} mute={props.get('mute')}: reset to unity")
-        self._spawn(
-            ("unity", spk),
-            ["pw-cli", "set-param", str(spk), "Props", f"{{ mute: false, volume: 1.0, channelVolumes: [ {vols} ] }}"],
-        )
-        return True
+    def pin_carrier_unity(self, g, now=None):
+        """The carrier nodes (protect stage input, sense source, protect
+        output, and amps sink) carry no user volume: the user's volume lives
+        in the voicing in front of the protect stage, and any volume or mute
+        on a carrier node drops the carrier and withholds the grant. Put any
+        non-unity or muted carrier node back to unity, at most once a second
+        per node. Returns True when any reset was started."""
+        self._reap()
+        now = time.monotonic() if now is None else now
+        targets = [
+            ("protect input", PROTECT_INPUT, self.amps + self.sense),
+            ("protect output", self.protect_out, self.amps),
+            ("amps sink", self.speaker, self.amps),
+        ]
+        if self.sense:
+            targets.insert(1, ("sense source", self.sense_name, self.sense))
+        active = set()
+        started = False
+        for label, name, min_ch in targets:
+            nid = g.node_id(name)
+            if nid is None:
+                continue
+            active.add(nid)
+            props = g.node_props(nid)
+            if not _needs_unity_reset(props):
+                continue
+            if ("unity", nid) in self.pending or now - self.last_unity.get(nid, -10.0) < 1.0:
+                continue
+            self.last_unity[nid] = now
+            cv = props.get("channelVolumes")
+            n = max(len(cv) if isinstance(cv, list) else 0, min_ch)
+            vols = ", ".join(["1.0"] * n)
+            sv = props.get("softVolumes")
+            soft = (
+                f" softMute={props.get('softMute')} softVolumes={sv}"
+                if props.get("softMute", False)
+                or (isinstance(sv, list) and any(abs(v - 1.0) > 1e-6 for v in sv))
+                else ""
+            )
+            log(f"{label} volume {props.get('volume')} {cv} mute={props.get('mute')}{soft}: reset to unity")
+            self._spawn(
+                ("unity", nid),
+                ["pw-cli", "set-param", str(nid), "Props", f"{{ mute: false, volume: 1.0, channelVolumes: [ {vols} ] }}"],
+            )
+            started = True
+        if self.last_unity:
+            self.last_unity = {k: v for k, v in self.last_unity.items() if k in active}
+        return started
 
     def load_volume(self, n):
         try:
@@ -1395,25 +1436,27 @@ class FaultMessage:
     """Shows the supervisor's latched fault as a desktop message, once per
     fault: the supervisor starts again after every sleep and latches a fault
     that is still there anew. It never waits for the message, so the report
-    is not delayed. busctl comes with systemd."""
+    is not delayed. busctl comes with systemd. `body` None: the text in the
+    file is the message."""
 
-    def __init__(self, path, popen=subprocess.Popen):
+    def __init__(self, path, popen=subprocess.Popen, title=FAULT_TITLE, body=FAULT_BODY):
         self.path = path
         self.popen = popen
+        self.title, self.body = title, body
         self.shown = set()
         self.proc = None
         self.why = None
         self.tries = 0
         self.next_try = 0.0
 
-    @staticmethod
-    def argv():
+    def argv(self):
         # Notify(app, replaces, icon, title, body, actions, hints, timeout);
         # urgency 2 (critical): it stays until the user closes it
         return [
             "busctl", "--user", "--timeout=5", "--", "call", "org.freedesktop.Notifications",
             "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
-            "speakerguardd", "0", "audio-speakers", FAULT_TITLE, FAULT_BODY, "0", "1", "urgency", "y", "2", "-1",
+            "speakerguardd", "0", "audio-speakers", self.title,
+            self.why if self.body is None else self.body, "0", "1", "urgency", "y", "2", "-1",
         ]  # fmt: skip
 
     def step(self, now):
@@ -1425,7 +1468,7 @@ class FaultMessage:
             if rc == 0:
                 self.shown.add(self.why)
             elif self.tries >= FAULT_TRIES:
-                log("the fault message could not be shown")
+                log(f"the message \"{self.title}\" could not be shown")
                 self.shown.add(self.why)
         try:
             with open(self.path) as f:
@@ -1445,7 +1488,7 @@ class FaultMessage:
                 self.argv(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
         except OSError as e:
-            log(f"the fault message could not be shown: {e}")
+            log(f"the message \"{self.title}\" could not be shown: {e}")
             self.shown.add(why)
 
 
@@ -1755,6 +1798,84 @@ class MicChain:
             pass
 
 
+def mic_array_conf(chain):
+    """The PipeWire file that goes with a chain file: gen.py's names, in the
+    directory beside the chain's. PipeWire started this watcher from it."""
+    d, name = os.path.split(chain)
+    return os.path.join(os.path.dirname(d), "pipewire", name.replace(".chain.conf", ".conf"))
+
+
+class MicArray:
+    """The raw array's node, which the processed source captures. PipeWire
+    opens the card once, as it starts, and never again. Started before
+    logind let its user at the card (a lingering user's PipeWire starts at
+    boot, others can win the race at login), it runs without the node. It is
+    then created here, once the card can be opened, with the arguments its
+    PipeWire file gives; it lives until PipeWire ends, like the original."""
+
+    def __init__(self, conf, pipewire="pipewire", run=subprocess.run, proc_asound="/proc/asound", dev_snd="/dev/snd"):
+        self.run = run
+        # PipeWire's own unit need not have its tools on PATH (NixOS).
+        self.bin = os.path.dirname(pipewire)
+        self.told = False
+        self._proc_asound = proc_asound
+        self._dev_snd = dev_snd
+        self.ready = False
+        self.delay = MIC_RESTART_S
+        self.next_try = 0.0
+        try:
+            with open(conf) as f:
+                text = re.sub(r"(?m)^\s*#.*$", "", f.read())
+            self.args = re.search(r"args\s*=\s*\{([^{}]*api\.alsa\.pcm\.source[^{}]*)\}", text).group(1)
+            self.name = re.search(r'node\.name\s*=\s*"([^"]+)"', self.args).group(1)
+            self.card, self.dev = re.search(r'api\.alsa\.path\s*=\s*"hw:CARD=([^,"]+),DEV=(\d+)"', self.args).groups()
+        except (OSError, AttributeError) as e:
+            log(f"mic: no raw array in {conf} ({e}): not looking for it")
+            self.ready = True
+
+    def _accessible(self):
+        try:
+            index = os.readlink(os.path.join(self._proc_asound, self.card)).removeprefix("card")
+        except OSError:
+            return False
+        return all(os.access(os.path.join(self._dev_snd, f), os.R_OK | os.W_OK)
+                   for f in (f"controlC{index}", f"pcmC{index}D{self.dev}c"))
+
+    def _present(self):
+        """Whether PipeWire has the node, None when it does not answer."""
+        try:
+            r = self.run([os.path.join(self.bin, "pw-dump"), "--no-colors", "Node"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            return any(((o.get("info") or {}).get("props") or {}).get("node.name") == self.name for o in json.loads(r.stdout))
+        except OSError as e:
+            if not self.told:
+                log(f"mic: cannot run pw-dump ({e}): the microphone stays off")
+                self.told = True
+        except (ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def step(self, now):
+        """True once the node is there. Creates it when it is missing and
+        its card can be opened, again with a growing delay if that fails."""
+        if self.ready or now < self.next_try or not self._accessible():
+            return self.ready
+        present = self._present()
+        if present is False:
+            try:
+                self.run([os.path.join(self.bin, "pw-cli"), "create-node", "adapter", "{" + self.args + " object.linger = true }"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            present = self._present()
+            log(f"mic: PipeWire started without {self.name}: "
+                + ("created it" if present else f"it cannot be created, trying again in {self.delay:.0f} s"))
+        self.ready = bool(present)
+        self.next_try = now + self.delay
+        self.delay = min(self.delay * 2, MIC_RESTART_MAX_S)
+        return self.ready
+
+
 def mic_want(connected):
     """Whether the chain runs for the jack's reading: not only when it
     reads disconnected (no jack, or an unreadable one, keeps it running)."""
@@ -1772,6 +1893,7 @@ def mic_main(argv):
     signal.pthread_sigmask(signal.SIG_SETMASK, set())
     jack = MicJack(args.card)
     chain = MicChain([args.pipewire, "-c", args.chain])
+    array = MicArray(mic_array_conf(args.chain), args.pipewire)
 
     def stop(*_):
         chain.stop()
@@ -1793,14 +1915,15 @@ def mic_main(argv):
                 log(f"mic: {MIC_JACK} {'on' if connected else 'off' if connected is False else 'unreadable'}: "
                     f"the microphone is {'on' if want else 'off'}")
             last = connected
-        due = chain.step(want, time.monotonic())
+        # The chain does not outlive a start without the array it captures
+        due = chain.step(array.step(time.monotonic()) and want, time.monotonic())
         timeout = MIC_POLL_S if jack.events else MIC_POLL_FALLBACK_S
         if jack.fd is None:
             timeout = MIC_POLL_S
         if due is not None:
             timeout = min(timeout, due)
         # a chain that exits wakes the next poll at the latest
-        if chain.proc is not None:
+        if chain.proc is not None or not array.ready:
             timeout = min(timeout, 1.0)
         try:
             ready, _, _ = select.select([jack.fd] if jack.events else [], [], [], timeout)
@@ -1808,6 +1931,26 @@ def mic_main(argv):
             ready = []
         if ready:
             jack.drain()
+
+
+def notice_main(path=NOTICE_PATH, done=None, popen=subprocess.Popen, sleep=time.sleep, clock=time.monotonic):
+    """`notice` (started by speakerguardd-provision graph-user): show the
+    upgrade's text in this login, once. The boot unit can write it after the
+    login, and the desktop can come up later still, so look for both for
+    FAULT_TRIES * FAULT_RETRY_S."""
+    done = done or f"/run/user/{os.getuid()}/speakerguardd-notice"
+    message = FaultMessage(path, popen=popen, title=NOTICE_TITLE, body=None)
+    end = clock() + FAULT_TRIES * FAULT_RETRY_S
+    while not os.path.exists(done) and clock() < end:
+        message.step(clock())
+        if message.shown:
+            try:
+                open(done, "w").close()
+            except OSError:
+                pass  # shown again if PipeWire restarts in this login
+            break
+        sleep(1.0)
+    return 0
 
 
 def machine(args):
@@ -1887,6 +2030,8 @@ def preparing_main(argv):
 
 
 def main():
+    if sys.argv[1:2] == ["notice"]:
+        return notice_main()
     if sys.argv[1:2] == ["mic"]:
         return mic_main(sys.argv[2:])
     if sys.argv[1:2] == ["preparing-sink"]:
@@ -1980,7 +2125,7 @@ def main():
         # while the stage still beats
         s.keep_hold(g, reported or s.reported_play or priming)
         s.reported_play = reported
-        s.pin_amps_unity(g)
+        s.pin_carrier_unity(g, now)
         s.keep_voicing_volume(g, now)
         s.keep_default_sink(g, now)
         fault.step(now)

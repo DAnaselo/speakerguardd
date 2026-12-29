@@ -6,7 +6,7 @@ Documentation=https://github.com/aurora-silicon/speakerguardd/blob/v2/packaging/
 # DefaultDependencies=no keeps this oneshot from blocking multi-user.target
 # or aurora-stage2-commit.service while a restore image fetch runs.
 DefaultDependencies=no
-After=basic.target local-fs.target sound.target network.target
+After=basic.target local-fs.target sound.target network.target speakerguardd-provision.service speakerguardd-v2-provision.service
 Before=shutdown.target
 Conflicts=shutdown.target
 ConditionPathExists=/proc/device-tree/compatible
