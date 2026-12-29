@@ -2959,6 +2959,19 @@ class MicArrayNode(unittest.TestCase):
         self.answers = True
         self.assertTrue(self.array.step(1.0))
 
+    def test_the_tools_come_from_the_directory_of_the_given_pipewire(self):
+        self.grant("controlC3", "pcmC3D0c")
+        ran = []
+
+        def run(argv, **kw):
+            ran.append(argv[0])
+            return self.run_tool([os.path.basename(argv[0]), *argv[1:]], **kw)
+
+        array = sgs.MicArray(os.path.join(self.PIPEWIRE, "sgv2-mic-j316.conf"), pipewire="/opt/pw/bin/pipewire", run=run,
+                             proc_asound=self.proc, dev_snd=self.dev)
+        self.assertTrue(array.step(0.0))
+        self.assertEqual(ran, ["/opt/pw/bin/pw-dump", "/opt/pw/bin/pw-cli", "/opt/pw/bin/pw-dump"])
+
     def test_a_node_that_cannot_be_created_is_tried_again_with_a_growing_delay(self):
         self.grant("controlC3", "pcmC3D0c")
         self.works = False
