@@ -6,6 +6,7 @@ Documentation=https://github.com/aurora-silicon/speakerguardd/blob/v2/packaging/
 # Wi-Fi and DNS come up. A failed upgrade starts no older daemon and
 # leaves the kernel's own limit in place.
 After=local-fs.target sound.target network.target
+After=speakerguardd-provision.service speakerguardd-v2-provision.service
 # Let the Stage 2 trial commit before a slow restore image fetch. The
 # optional commit service is ordered only when the boot already starts it.
 After=multi-user.target aurora-stage2-commit.service

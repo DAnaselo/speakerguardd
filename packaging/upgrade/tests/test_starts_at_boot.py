@@ -33,7 +33,8 @@ class UpgradeUnit(unittest.TestCase):
                 self.assertNotIn("network-online.target", value.split())
                 self.assertNotIn("NetworkManager-wait-online.service", value.split())
         self.assertTrue({"multi-user.target", "aurora-stage2-commit.service",
-                         "sound.target", "local-fs.target", "network.target"} <= after)
+                         "sound.target", "local-fs.target", "network.target",
+                         "speakerguardd-provision.service", "speakerguardd-v2-provision.service"} <= after)
         self.assertIn("WantedBy=multi-user.target", lines)
         self.assertIn("ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot", lines)
         self.assertIn("SuccessExitStatus=1 2", lines)

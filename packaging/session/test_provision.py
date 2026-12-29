@@ -4863,5 +4863,210 @@ class SpeakerDefault(Base):
         os.makedirs(path)
         self.assertFalse(prov.migrate_speaker_default())
 
+class ProvisionUpgradeOverlapTest(Base):
+    """Regression tests for the J615 first-boot overlap between
+    aurora-speaker-upgrade and speakerguardd-v2-provision / seat."""
+
+    def test_gate_seat_pending_admits_only_seat_unit(self):
+        self.board("j999")
+        self.ctl({"dump_rc": 1})
+        g = os.path.join(self.t, "gate.json")
+        with open(g, "w") as f:
+            json.dump(GATE, f)
+        marker = os.path.join(self.t, "seat-pending")
+        with open(marker, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        self.patch(gate, "kernel_interface", lambda wait, **kw: ("dual", "AppleJ615"))
+        self.patch(gate, "PROVISION_CONF", os.path.join(self.t, "provision.conf"))
+
+        def decide_for(caller_unit):
+            a = types.SimpleNamespace(
+                gate=g, dt=self.dt, tuning_cli=self.cli, wait=0, state=self.p.state,
+                cmd="prepare", setting=os.path.join(self.t, "upgrade-interface"),
+                seat_pending=marker, caller_unit=caller_unit,
+            )
+            return gate.decide(a)[0]
+
+        self.assertTrue(decide_for("speakerguardd-v2-seat.service"))
+        self.assertTrue(decide_for("speakerguardd-seat.service"))
+        for non_seat in ("speakerguardd-v2-provision.service", "speakerguardd-provision.service",
+                         "speakerguardd-v2-selfcheck.service", "speakerguardd-selfcheck.service"):
+            self.assertFalse(decide_for(non_seat), non_seat)
+        # Verify cgroupv2 path parsing
+        cg = os.path.join(self.t, "cgroup")
+        for line, want in (("0::/system.slice/speakerguardd-v2-provision.service\n", "speakerguardd-v2-provision.service"),
+                           ("0::/system.slice/speakerguardd-v2-seat.service\n", "speakerguardd-v2-seat.service"),
+                           ("0::/user.slice/user-1000.slice/session-2.scope\n", None)):
+            with open(cg, "w") as f:
+                f.write(line)
+            self.assertEqual(gate._caller_unit(cg), want)
+
+    def test_session_start_resolves_installed_v2_graph_unit(self):
+        udir = os.path.join(self.p.root, "usr", "lib", "systemd", "user")
+        os.makedirs(udir, exist_ok=True)
+        with open(os.path.join(udir, "speakerguardd-v2-graph.service"), "w") as f:
+            f.write("[Unit]\n")
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.session_stopped, "user=alice\nunits=pipewire.socket,pipewire.service\n")
+        calls = []
+
+        def fake_usctl(user, *a, timeout=60):
+            calls.append((user, a))
+            return prov.subprocess.CompletedProcess(a, 0, "", "")
+
+        self.patch(prov, "user_systemctl", fake_usctl)
+        self.patch(prov, "unit_states", lambda user, units, timeout=20: {u: "active" for u in units})
+        down = prov.session_start(self.p, "speakerguardd-graph.service", wait=1.0)
+        self.assertEqual(down, [])
+        self.assertEqual(calls[0], ("alice", ("start", "speakerguardd-v2-graph.service")))
+        self.assertEqual(calls[1], ("alice", ("reset-failed", "speakerguardd-v2-session.service")))
+
+    def test_cmd_run_serializes_behind_prepare_lock_and_reenters_for_ancestor(self):
+        import fcntl
+        import threading
+
+        os.makedirs(self.p.graph, exist_ok=True)
+        fd = os.open(self.p.prepare_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        entered = []
+        done = threading.Event()
+
+        def worker():
+            with prov.prepare_lock(self.p):
+                entered.append(time.monotonic())
+            done.set()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        time.sleep(0.15)
+        self.assertEqual(entered, [])
+        released_at = time.monotonic()
+        os.close(fd)
+        t.join(timeout=5)
+        self.assertTrue(done.is_set())
+        self.assertGreaterEqual(entered[0], released_at - 0.01)
+
+        # Direct child of the lock holder re-enters without deadlocking
+        fd2 = os.open(self.p.prepare_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd2, fcntl.LOCK_EX)
+        old_env = os.environ.get(prov.PREPARE_LOCK_ENV)
+        os.environ[prov.PREPARE_LOCK_ENV] = str(os.getpid())
+        try:
+            with prov.prepare_lock(self.p):
+                reentered = True
+            self.assertTrue(reentered)
+        finally:
+            if old_env is None:
+                os.environ.pop(prov.PREPARE_LOCK_ENV, None)
+            else:
+                os.environ[prov.PREPARE_LOCK_ENV] = old_env
+            os.close(fd2)
+
+    def test_cmd_run_defers_when_seat_pending_without_interface_or_bundle(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, prov.GENERATED + "\nSGV2_USER=alice\n")
+        sp = os.path.join(self.t, "seat-pending")
+        with open(sp, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        a = self.args("run")
+        a.seat_pending = sp
+        mic_called = []
+        self.patch(prov, "mic_step", lambda *_: mic_called.append(True))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = prov.cmd_run(a, self.p)
+        self.assertEqual(rc, prov.EXIT_NO_SEAT)
+        self.assertFalse(os.path.exists(self.p.conf))
+        self.assertEqual(mic_called, [])
+
+    def test_seat_waits_for_active_upgrade_lock(self):
+        import fcntl
+        import threading
+
+        os.makedirs(os.path.dirname(self.p.upgrade_lock), exist_ok=True)
+        fd = os.open(self.p.upgrade_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        checked = []
+
+        def release_soon():
+            time.sleep(0.2)
+            checked.append(("release", time.monotonic()))
+            os.close(fd)
+
+        t = threading.Thread(target=release_soon)
+        t.start()
+        with contextlib.redirect_stderr(io.StringIO()):
+            ok = prov.wait_for_upgrade(self.p, limit=5.0)
+        done_at = time.monotonic()
+        t.join(timeout=5)
+        self.assertTrue(ok)
+        self.assertEqual(len(checked), 1)
+        self.assertGreaterEqual(done_at, checked[0][1] - 0.01)
+
+    def test_locked_handover_skips_v2_restart_when_seat_pending(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.conf,
+                          prov.GENERATED + "\nSGV2_USER=olduser\nSGV2_UID=999\nSGV2_ARGS=\"--uid 999 --x\"\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=olduser\n")
+        sp = os.path.join(self.t, "seat-pending")
+        with open(sp, "w") as f:
+            f.write("2026-12-29T18:19:06+1100\n")
+        a = self.args("seat")
+        a.seat_pending = sp
+        a.unit = "speakerguardd-v2.service"
+        calls = []
+        self.patch(prov, "by_name", lambda n: ME)
+        self.patch(prov, "release_host", lambda p, u: True)
+        self.patch(prov, "restart_released", lambda *_: None)
+        self.patch(prov, "unit_state", lambda u: ("inactive", False, 0))
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "ensure_pipewire_graph_requirement", lambda *_: None)
+        self.patch(prov, "refresh_session", lambda *_: None)
+        self.patch(prov, "restore_stopped_sockets", lambda *_: [])
+        with mock.patch.object(prov.subprocess, "run", lambda cmd, **kw: (calls.append(cmd), prov.subprocess.CompletedProcess(cmd, 0, "", ""))[1]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                prov.locked_handover(a, self.p, ME.pw_name, True)
+        self.assertNotIn(["systemctl", "restart", "--no-block", "speakerguardd-v2.service"], calls)
+
+    def test_cmd_seat_starts_limit_after_upgrade_wait(self):
+        a = self.args("seat")
+        a.seat_state = os.path.join(self.t, "seat0")
+        with open(a.seat_state, "w") as f:
+            f.write("ACTIVE=c1\n")
+        now = [100.0]
+        seen_limits = []
+        rounds = []
+
+        def fake_wait(p, lock_path=None):
+            # Simulate waiting 34 s for aurora-speaker-upgrade (> SEAT_LIMIT_S = 30 s)
+            now[0] += 34.0
+            return True
+
+        def fake_seat_round(args, p):
+            rounds.append(now[0])
+            return False
+
+        def fake_seat_changed(path, seen, limit):
+            seen_limits.append(limit)
+            return False
+
+        self.patch(prov.time, "monotonic", lambda: now[0])
+        self.patch(prov, "wait_for_upgrade", fake_wait)
+        self.patch(prov, "seat_round", fake_seat_round)
+        self.patch(prov, "seat_changed", fake_seat_changed)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(len(rounds), 1)
+        # Deadline must be computed AFTER wait_for_upgrade (134 + 30 = 164), not before (130)
+        self.assertEqual(seen_limits, [134.0 + prov.SEAT_LIMIT_S])
+
+        # When wait_for_upgrade times out (False), cmd_seat returns 0 without calling seat_round
+        rounds.clear()
+        seen_limits.clear()
+        self.patch(prov, "wait_for_upgrade", lambda p, lock_path=None: False)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual(rounds, [])
+        self.assertEqual(seen_limits, [])
+
+
 if __name__ == "__main__":
     unittest.main()
