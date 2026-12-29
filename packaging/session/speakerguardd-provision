@@ -1791,8 +1791,6 @@ def read_preparing(p):
         return None
     if pid <= 0 or not _pid_alive(pid):
         return None
-    if kv.get("stage") == "wait-network":
-        return None
     return kv
 
 
