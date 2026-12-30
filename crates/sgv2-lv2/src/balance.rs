@@ -36,7 +36,7 @@ struct Instance {
     target: [f32; 2],
     /// Gain change per frame.
     step: f32,
-    /// Before the first block a gain is installed, not ramped to.
+    /// Until the first block with a volume a gain is installed, not ramped to.
     started: bool,
 }
 
@@ -91,7 +91,7 @@ unsafe extern "C" fn run(h: *mut c_void, frames: u32) {
     // SAFETY: LV2 passes the live handle returned by instantiate, or null.
     let Some(i) = (unsafe { h.cast::<Instance>().as_mut() }) else { return };
     let frames = frames as usize;
-    let complete = i.ports[..VOLUME].iter().all(|p| !p.is_null());
+    let complete = i.ports.iter().all(|p| !p.is_null());
     let (volume, gains) = if complete {
         // SAFETY: complete checked both control inputs; each holds one f32.
         unsafe { split(*i.ports[VOLUME_L], *i.ports[VOLUME_R]) }
@@ -113,10 +113,10 @@ unsafe extern "C" fn run(h: *mut c_void, frames: u32) {
     }
     if let Some(g) = gains {
         i.target = g;
-    }
-    if !i.started && frames > 0 {
-        i.gain = i.target;
-        i.started = true;
+        if !i.started && frames > 0 {
+            i.gain = g;
+            i.started = true;
+        }
     }
     for k in 0..frames {
         // Both inputs before either output: LV2 permits in-place ports.

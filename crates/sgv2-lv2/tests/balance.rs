@@ -146,6 +146,19 @@ fn a_moved_balance_ramps_and_a_mute_leaves_it_where_it_is() {
 }
 
 #[test]
+fn a_sink_that_starts_muted_has_its_balance_from_the_first_sound() {
+    let mut b = Balance::new();
+    for (l, r) in [(0.0, 0.0), (f32::NAN, 0.5)] {
+        b.run(&mut program(0, 512), l, Some(r));
+    }
+    let want = program(512, 512);
+    let mut x = want.clone();
+    assert_eq!(b.run(&mut x, 0.5, Some(0.0)), 0.5);
+    assert_eq!(x[0], want[0]);
+    assert!(x[1].iter().all(|v| *v == 0.0), "the quiet side is heard");
+}
+
+#[test]
 fn a_volume_that_is_not_a_number_reaches_the_voicing_which_silences() {
     let mut b = Balance::new();
     for (l, r) in [(f32::NAN, 0.5), (0.5, f32::NAN), (0.5, f32::INFINITY)] {
@@ -159,7 +172,7 @@ fn a_missing_port_silences_the_outputs() {
     // missing one.
     unsafe {
         let d = &*balance::descriptor(0);
-        for missing in 0..6u32 {
+        for missing in 0..7u32 {
             let b = Balance::new();
             let mut audio = [[0.5f32; 19]; 4];
             let (mut volumes, mut volume) = ([0.5f32; 2], 0.5f32);
@@ -169,9 +182,11 @@ fn a_missing_port_silences_the_outputs() {
             for (c, p) in volumes.iter_mut().enumerate().filter(|(c, _)| 4 + *c as u32 != missing) {
                 (d.connect_port)(b.0, 4 + c as u32, (p as *mut f32).cast());
             }
-            (d.connect_port)(b.0, 6, (&mut volume as *mut f32).cast());
+            if missing != 6 {
+                (d.connect_port)(b.0, 6, (&mut volume as *mut f32).cast());
+            }
             (d.run)(b.0, 19);
-            assert_eq!(volume, 0.0);
+            assert!(missing == 6 || volume == 0.0);
             for (c, p) in audio.iter().enumerate().skip(2).filter(|(c, _)| *c as u32 != missing) {
                 assert!(p.iter().all(|v| *v == 0.0), "port {c} without port {missing}");
             }
